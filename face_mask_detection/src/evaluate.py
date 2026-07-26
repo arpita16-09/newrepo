@@ -1,4 +1,4 @@
-"""Evaluate detector: mAP@0.5, per-class P/R/F1, overlay 10 test images."""
+"""Evaluate classifier (P/R/F1) and full-image detector (mAP@0.5)."""
 
 from __future__ import annotations
 
@@ -6,9 +6,9 @@ import argparse
 import json
 import random
 import sys
-from collections import defaultdict
 from pathlib import Path
 
+import cv2
 import numpy as np
 import tensorflow as tf
 from PIL import Image
@@ -19,18 +19,17 @@ if str(ROOT) not in sys.path:
 
 from src import config
 from src.data_loader import load_splits
+from src.face_detector import YuNetFaceDetector
 from src.metrics import (
+    classification_metrics,
     compute_detection_metrics,
-    decode_ground_truth,
-    decode_predictions,
     match_detections,
 )
 from src.model import build_mask_detector
-from src.visualize import draw_boxes_tf, save_prediction_figure
+from src.visualize import draw_boxes_tf, plot_confusion_matrix, save_prediction_figure
 
 
 def load_trained_model(weights_or_keras: Path | str | None = None):
-    """Load best keras model or rebuild + weights."""
     keras_path = Path(weights_or_keras or config.MODELS_DIR / "mask_detector_final.keras")
     best_path = config.MODELS_DIR / "best_mask_detector.keras"
     for path in (keras_path, best_path):
@@ -40,7 +39,6 @@ def load_trained_model(weights_or_keras: Path | str | None = None):
 
     weights = config.MODELS_DIR / "mask_detector.weights.h5"
     model = build_mask_detector(freeze_backbone=False)
-    # Build
     model(tf.zeros((1, config.IMAGE_SIZE, config.IMAGE_SIZE, 3)))
     if weights.exists():
         model.load_weights(str(weights))
@@ -50,25 +48,89 @@ def load_trained_model(weights_or_keras: Path | str | None = None):
     return model
 
 
-def _load_image_01(path: str) -> np.ndarray:
-    img = Image.open(path).convert("RGB")
-    img = img.resize((config.IMAGE_SIZE, config.IMAGE_SIZE))
-    arr = np.asarray(img).astype(np.float32) / 255.0
-    return arr
-
-
-def predict_item(model, item: dict):
-    image_01 = _load_image_01(item["image_path"])
-    x = tf.keras.applications.mobilenet_v2.preprocess_input(image_01 * 255.0)
+def classify_crop(model, crop_rgb_01: np.ndarray) -> tuple[int, float, np.ndarray]:
+    """Classify a face crop; also return refined box in crop coords."""
+    resized = cv2.resize(crop_rgb_01, (config.IMAGE_SIZE, config.IMAGE_SIZE))
+    x = tf.keras.applications.mobilenet_v2.preprocess_input(resized * 255.0)
     x = np.expand_dims(x, 0)
     preds = model(x, training=False)
-    if isinstance(preds, dict):
-        boxes = preds["boxes"].numpy()[0]
-        labels = preds["labels"].numpy()[0]
-    else:
-        # SavedModel / tuple fallback
-        boxes, labels = preds[0].numpy()[0], preds[1].numpy()[0]
-    return image_01, boxes, labels
+    probs = preds["labels"].numpy()[0]
+    box = preds["boxes"].numpy()[0]
+    cls_id = int(np.argmax(probs))
+    score = float(probs[cls_id])
+    return cls_id, score, box
+
+
+def evaluate_classification(model, crops: list[dict]) -> dict:
+    y_true, y_pred = [], []
+    for c in crops:
+        img = np.asarray(Image.open(c["image_path"]).convert("RGB"), np.float32) / 255.0
+        y0, x0, y1, x1 = c["crop"]
+        crop = img[y0:y1, x0:x1]
+        if crop.size == 0:
+            continue
+        cls_id, _, _ = classify_crop(model, crop)
+        y_true.append(c["label"])
+        y_pred.append(cls_id)
+    metrics = classification_metrics(np.array(y_true), np.array(y_pred))
+    return metrics
+
+
+def detect_full_image(model, face_det: YuNetFaceDetector, bgr: np.ndarray, conf: float):
+    """YuNet proposals → MobileNetV2 mask classifier (+ box refine in crop)."""
+    h, w = bgr.shape[:2]
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+    proposals = face_det.detect(bgr)
+    detections = []
+    for box_norm, face_score in proposals:
+        ymin, xmin, ymax, xmax = box_norm
+        # pad crop like training
+        cy0 = max(0, int((ymin - 0.05) * h))
+        cx0 = max(0, int((xmin - 0.05) * w))
+        cy1 = min(h, int((ymax + 0.05) * h))
+        cx1 = min(w, int((xmax + 0.05) * w))
+        crop = rgb[cy0:cy1, cx0:cx1]
+        if crop.size == 0:
+            continue
+        cls_id, cls_score, refined = classify_crop(model, crop)
+        score = cls_score * float(face_score)
+        if score < conf:
+            continue
+        # Map refined box back to full-image normalized coords
+        ch = max(cy1 - cy0, 1)
+        cw = max(cx1 - cx0, 1)
+        ry0 = (cy0 + refined[0] * ch) / h
+        rx0 = (cx0 + refined[1] * cw) / w
+        ry1 = (cy0 + refined[2] * ch) / h
+        rx1 = (cx0 + refined[3] * cw) / w
+        # Fallback to proposal if refine is degenerate
+        if ry1 <= ry0 or rx1 <= rx0:
+            final = box_norm
+        else:
+            final = np.array([ry0, rx0, ry1, rx1], dtype=np.float32)
+        detections.append((final, cls_id, score))
+    detections.sort(key=lambda t: -t[2])
+    return detections
+
+
+def evaluate_detection(model, images: list[dict], conf: float) -> dict:
+    face_det = YuNetFaceDetector()
+    all_records = []
+    gt_counts: dict[int, int] = {}
+    for item in images:
+        bgr = cv2.imread(item["image_path"])
+        if bgr is None:
+            continue
+        preds = detect_full_image(model, face_det, bgr, conf)
+        gts = [
+            (item["boxes"][i], int(item["labels"][i]))
+            for i in range(len(item["labels"]))
+        ]
+        recs, counts = match_detections(preds, gts, config.IOU_THRESHOLD)
+        all_records.extend(recs)
+        for k, v in counts.items():
+            gt_counts[k] = gt_counts.get(k, 0) + v
+    return compute_detection_metrics(all_records, gt_counts)
 
 
 def evaluate(
@@ -82,80 +144,90 @@ def evaluate(
     config.METRICS_DIR.mkdir(parents=True, exist_ok=True)
 
     splits = load_splits()
-    items = splits[split]
     model = load_trained_model()
 
-    all_records = []
-    gt_counts: dict[int, int] = defaultdict(int)
+    print(f"Evaluating classification on {len(splits[split]['crops'])} {split} crops...")
+    cls_metrics = evaluate_classification(model, splits[split]["crops"])
+    print(f"Evaluating detection mAP on {len(splits[split]['images'])} {split} images...")
+    det_metrics = evaluate_detection(model, splits[split]["images"], conf_threshold)
 
-    print(f"Evaluating {len(items)} {split} images...")
-    for item in items:
-        image_01, pred_boxes, pred_labels = predict_item(model, item)
-        preds = decode_predictions(pred_boxes, pred_labels, conf_threshold)
-        gts = decode_ground_truth(item["boxes"], item["labels"], item["mask"])
-        records, counts = match_detections(preds, gts, config.IOU_THRESHOLD)
-        all_records.extend(records)
-        for k, v in counts.items():
-            gt_counts[k] += v
-        _ = image_01  # silence lint in loop
-
-    metrics = compute_detection_metrics(all_records, dict(gt_counts))
+    combined = {
+        "classification": cls_metrics,
+        "detection": det_metrics,
+        "conf_threshold": conf_threshold,
+        "iou_threshold": config.IOU_THRESHOLD,
+        "split": split,
+    }
     out_json = config.METRICS_DIR / f"metrics_{split}.json"
-    out_json.write_text(json.dumps(metrics, indent=2))
+    out_json.write_text(json.dumps(combined, indent=2))
+    plot_confusion_matrix(cls_metrics["confusion_matrix"], config.FIGURES_DIR / "confusion_matrix.png")
 
-    # Pretty print
-    print("\n========== Detection Report ==========")
-    print(f"Split           : {split}")
-    print(f"IoU threshold   : {config.IOU_THRESHOLD}")
-    print(f"Conf threshold  : {conf_threshold}")
-    print(f"mAP@0.5         : {metrics['mAP@0.5']:.4f}")
-    print("\nPer-class Precision / Recall / F1 / AP:")
+    print("\n========== Classification Report (face crops) ==========")
+    print(f"Accuracy: {cls_metrics['accuracy']:.4f}")
+    print(f"{'class':28s} {'P':>7s} {'R':>7s} {'F1':>7s} {'N':>5s}")
+    for name, row in cls_metrics["per_class"].items():
+        print(
+            f"{name:28s} {row['precision']:7.3f} {row['recall']:7.3f} "
+            f"{row['f1']:7.3f} {row['support']:5d}"
+        )
+
+    print("\n========== Detection Report (YuNet + CNN) ==========")
+    print(f"mAP@0.5: {det_metrics['mAP@0.5']:.4f}")
     print(f"{'class':28s} {'P':>7s} {'R':>7s} {'F1':>7s} {'AP':>7s} {'N':>5s}")
-    for name, row in metrics["per_class"].items():
+    for name, row in det_metrics["per_class"].items():
         print(
             f"{name:28s} {row['precision']:7.3f} {row['recall']:7.3f} "
             f"{row['f1']:7.3f} {row['ap']:7.3f} {row['support']:5d}"
         )
-    print("======================================\n")
+    print("====================================================\n")
 
     # Overlay predictions on N random test images
+    face_det = YuNetFaceDetector()
     rng = random.Random(seed)
-    sample = items if len(items) <= num_viz else rng.sample(items, num_viz)
+    images = splits[split]["images"]
+    sample = images if len(images) <= num_viz else rng.sample(images, num_viz)
     viz_paths = []
     for i, item in enumerate(sample):
-        image_01, pred_boxes, pred_labels = predict_item(model, item)
-        out = config.PREDICTIONS_DIR / f"test_overlay_{i:02d}.png"
-        save_prediction_figure(
-            image_01,
-            pred_boxes,
-            pred_labels,
-            item["boxes"],
-            item["labels"],
-            item["mask"],
-            out,
-            conf_threshold=conf_threshold,
-            title=Path(item["image_path"]).name,
-        )
-        # Also save a pure prediction overlay for the report gallery
-        preds = decode_predictions(pred_boxes, pred_labels, conf_threshold)
+        bgr = cv2.imread(item["image_path"])
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+        # resize display to model size for consistent overlays
+        disp = cv2.resize(rgb, (config.IMAGE_SIZE, config.IMAGE_SIZE))
+        preds = detect_full_image(model, face_det, bgr, conf_threshold)
         pr_boxes = (
             np.array([p[0] for p in preds], dtype=np.float32)
             if preds
             else np.zeros((0, 4), np.float32)
         )
         pr_ids = [p[1] for p in preds]
-        overlay = draw_boxes_tf(image_01, pr_boxes, pr_ids)
+        gt_boxes = item["boxes"]
+        gt_ids = [int(x) for x in item["labels"]]
+        out = config.PREDICTIONS_DIR / f"test_overlay_{i:02d}.png"
+        save_prediction_figure(
+            disp,
+            gt_boxes,
+            gt_ids,
+            pr_boxes,
+            pr_ids,
+            out,
+            title=Path(item["image_path"]).name,
+        )
+        overlay = draw_boxes_tf(disp, pr_boxes, pr_ids)
         Image.fromarray(overlay).save(config.PREDICTIONS_DIR / f"pred_only_{i:02d}.png")
         viz_paths.append(str(out))
         print(f"  wrote {out}")
 
-    manifest = {
-        "metrics_path": str(out_json),
-        "overlays": viz_paths,
-        "mAP@0.5": metrics["mAP@0.5"],
-    }
-    (config.METRICS_DIR / "eval_manifest.json").write_text(json.dumps(manifest, indent=2))
-    return metrics
+    (config.METRICS_DIR / "eval_manifest.json").write_text(
+        json.dumps(
+            {
+                "metrics_path": str(out_json),
+                "overlays": viz_paths,
+                "mAP@0.5": det_metrics["mAP@0.5"],
+                "classification_accuracy": cls_metrics["accuracy"],
+            },
+            indent=2,
+        )
+    )
+    return combined
 
 
 def parse_args():

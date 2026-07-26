@@ -9,11 +9,10 @@ import numpy as np
 import tensorflow as tf
 
 from . import config
-from .metrics import decode_ground_truth, decode_predictions
 
 
 def _color_for_class(cls_id: int) -> tuple[float, float, float]:
-    name = config.IDX_TO_CLASS.get(cls_id, "no_object")
+    name = config.IDX_TO_CLASS.get(int(cls_id), "with_mask")
     return config.CLASS_COLORS[name]
 
 
@@ -21,9 +20,8 @@ def draw_boxes_tf(
     image: np.ndarray | tf.Tensor,
     boxes: np.ndarray,
     class_ids: list[int] | None = None,
-    scores: list[float] | None = None,
 ) -> np.ndarray:
-    """Overlay boxes with ``tf.image.draw_bounding_boxes`` and return uint8 RGB."""
+    """Overlay boxes with ``tf.image.draw_bounding_boxes``; return uint8 RGB."""
     if isinstance(image, np.ndarray):
         img = image.astype(np.float32)
         if img.max() > 1.5:
@@ -31,75 +29,49 @@ def draw_boxes_tf(
     else:
         img = image.numpy().astype(np.float32)
 
-    if img.ndim == 3:
-        img_b = np.expand_dims(img, 0)
-    else:
-        img_b = img
+    img_b = np.expand_dims(img, 0) if img.ndim == 3 else img
+    if boxes is None or len(boxes) == 0:
+        return (np.clip(img_b[0], 0, 1) * 255).astype(np.uint8)
 
-    if boxes.size == 0:
-        out = (np.clip(img_b[0], 0, 1) * 255).astype(np.uint8)
-        return out
-
-    boxes_b = boxes.reshape(1, -1, 4).astype(np.float32)
-
-    # Per-box colors: draw sequentially so each class gets its color
+    boxes_b = np.asarray(boxes, dtype=np.float32).reshape(1, -1, 4)
     canvas = tf.convert_to_tensor(img_b, dtype=tf.float32)
     if class_ids is None:
-        colors = np.array([[1.0, 0.0, 0.0]], dtype=np.float32)
-        canvas = tf.image.draw_bounding_boxes(canvas, boxes_b, colors)
+        canvas = tf.image.draw_bounding_boxes(
+            canvas, boxes_b, np.array([[1.0, 0.0, 0.0]], np.float32)
+        )
     else:
         for i, cls_id in enumerate(class_ids):
-            color = np.array([_color_for_class(int(cls_id))], dtype=np.float32)
-            one = boxes_b[:, i : i + 1, :]
-            canvas = tf.image.draw_bounding_boxes(canvas, one, color)
-
-    out = canvas.numpy()[0]
-    out = (np.clip(out, 0, 1) * 255).astype(np.uint8)
-
-    # Annotate labels with matplotlib-free OpenCV-style text via PIL optional;
-    # keep pixel overlay here and let callers add legends.
-    _ = scores  # reserved for callers that stamp text
+            color = np.array([_color_for_class(cls_id)], dtype=np.float32)
+            canvas = tf.image.draw_bounding_boxes(
+                canvas, boxes_b[:, i : i + 1, :], color
+            )
+    out = (np.clip(canvas.numpy()[0], 0, 1) * 255).astype(np.uint8)
     return out
 
 
 def save_prediction_figure(
     image_01: np.ndarray,
+    gt_boxes: np.ndarray,
+    gt_labels: list[int],
     pred_boxes: np.ndarray,
-    pred_labels: np.ndarray,
-    true_boxes: np.ndarray,
-    true_labels: np.ndarray,
-    true_mask: np.ndarray,
+    pred_labels: list[int],
     out_path: Path | str,
-    conf_threshold: float = config.CONF_THRESHOLD,
     title: str = "",
 ) -> Path:
-    """Save side-by-side GT vs prediction figure."""
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    preds = decode_predictions(pred_boxes, pred_labels, conf_threshold)
-    gts = decode_ground_truth(true_boxes, true_labels, true_mask)
-
-    gt_boxes = np.array([g[0] for g in gts], dtype=np.float32) if gts else np.zeros((0, 4), np.float32)
-    gt_ids = [g[1] for g in gts]
-    pr_boxes = np.array([p[0] for p in preds], dtype=np.float32) if preds else np.zeros((0, 4), np.float32)
-    pr_ids = [p[1] for p in preds]
-    pr_scores = [p[2] for p in preds]
-
-    img_gt = draw_boxes_tf(image_01, gt_boxes, gt_ids)
-    img_pr = draw_boxes_tf(image_01, pr_boxes, pr_ids, pr_scores)
+    img_gt = draw_boxes_tf(image_01, gt_boxes, gt_labels)
+    img_pr = draw_boxes_tf(image_01, pred_boxes, pred_labels)
 
     fig, axes = plt.subplots(1, 2, figsize=(12, 5))
     axes[0].imshow(img_gt)
     axes[0].set_title("Ground Truth")
     axes[0].axis("off")
     axes[1].imshow(img_pr)
-    axes[1].set_title("Predictions")
+    axes[1].set_title("Predictions (YuNet + MobileNetV2)")
     axes[1].axis("off")
-
-    legend = " | ".join(
-        f"{name}" for name in config.CLASS_NAMES
-    )
+    legend = " | ".join(config.CLASS_NAMES)
     fig.suptitle((title + "\n" if title else "") + legend, fontsize=10)
     fig.tight_layout()
     fig.savefig(out_path, dpi=140, bbox_inches="tight")
@@ -110,10 +82,12 @@ def save_prediction_figure(
 def plot_history(history: dict, out_path: Path | str) -> Path:
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig, axes = plt.subplots(1, 3, figsize=(14, 4))
-    for ax, key in zip(axes, ["loss", "box_loss", "cls_loss"]):
-        if key in history:
-            ax.plot(history[key], label="train")
+    keys = [k for k in ("loss", "box_loss", "cls_loss", "accuracy") if k in history]
+    fig, axes = plt.subplots(1, len(keys), figsize=(4 * len(keys), 4))
+    if len(keys) == 1:
+        axes = [axes]
+    for ax, key in zip(axes, keys):
+        ax.plot(history[key], label="train")
         val_key = f"val_{key}"
         if val_key in history:
             ax.plot(history[val_key], label="val")
@@ -121,6 +95,28 @@ def plot_history(history: dict, out_path: Path | str) -> Path:
         ax.set_xlabel("epoch")
         ax.legend()
         ax.grid(True, alpha=0.3)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=140, bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
+def plot_confusion_matrix(cm: list[list[int]], out_path: Path | str) -> Path:
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    arr = np.asarray(cm)
+    fig, ax = plt.subplots(figsize=(6, 5))
+    im = ax.imshow(arr, cmap="Blues")
+    ax.set_xticks(range(len(config.CLASS_NAMES)))
+    ax.set_yticks(range(len(config.CLASS_NAMES)))
+    ax.set_xticklabels(config.CLASS_NAMES, rotation=30, ha="right")
+    ax.set_yticklabels(config.CLASS_NAMES)
+    ax.set_xlabel("Predicted")
+    ax.set_ylabel("True")
+    for i in range(arr.shape[0]):
+        for j in range(arr.shape[1]):
+            ax.text(j, i, str(arr[i, j]), ha="center", va="center")
+    fig.colorbar(im, ax=ax, fraction=0.046)
     fig.tight_layout()
     fig.savefig(out_path, dpi=140, bbox_inches="tight")
     plt.close(fig)

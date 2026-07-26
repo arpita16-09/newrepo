@@ -32,8 +32,8 @@ def load_detector(conf: float) -> MaskDetectorInference:
 def main():
     st.title("Face Mask Detection")
     st.caption(
-        "CNN detector (MobileNetV2 + box/class heads) · "
-        "classes: with_mask · without_mask · mask_weared_incorrect"
+        "YuNet face proposals + MobileNetV2 (box refine + class heads) · "
+        "with_mask · without_mask · mask_weared_incorrect"
     )
 
     with st.sidebar:
@@ -91,7 +91,7 @@ def main():
             import json
 
             splits = json.loads(splits_path.read_text())
-            test_items = splits.get("test", [])
+            test_items = splits.get("test", {}).get("images", [])
             if not test_items:
                 st.warning("Test split is empty.")
             else:

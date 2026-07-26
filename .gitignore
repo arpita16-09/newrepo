@@ -9,14 +9,12 @@ venv/
 *.h5
 *.keras
 *.tflite
+*.onnx
 .tf_cache/
 face_mask_detection/data/raw/
 face_mask_detection/data/processed/
-face_mask_detection/outputs/models/
-face_mask_detection/outputs/predictions/
-face_mask_detection/outputs/figures/
-face_mask_detection/outputs/metrics/
-!face_mask_detection/outputs/**/.gitkeep
+face_mask_detection/outputs/models/**
+!face_mask_detection/outputs/models/.gitkeep
 .streamlit/secrets.toml
 *.zip
 .cache/

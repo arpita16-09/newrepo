@@ -1,4 +1,4 @@
-"""Export and quantize the detector to TensorFlow Lite."""
+"""Export and quantize the mask classifier to TensorFlow Lite."""
 
 from __future__ import annotations
 
@@ -20,29 +20,31 @@ from src.evaluate import load_trained_model
 
 def _representative_dataset(num_samples: int = 100):
     splits = load_splits()
-    items = splits["train"][:num_samples]
+    crops = splits["train"]["crops"][:num_samples]
 
     def gen():
-        for item in items:
-            raw = tf.io.read_file(item["image_path"])
+        for c in crops:
+            raw = tf.io.read_file(c["image_path"])
             image = tf.io.decode_image(raw, channels=3, expand_animations=False)
             image = tf.image.convert_image_dtype(image, tf.float32)
-            image = tf.image.resize(image, (config.IMAGE_SIZE, config.IMAGE_SIZE))
-            image = tf.keras.applications.mobilenet_v2.preprocess_input(image * 255.0)
-            yield [tf.expand_dims(image, 0)]
+            y0, x0, y1, x1 = c["crop"]
+            crop = image[y0:y1, x0:x1, :]
+            crop = tf.image.resize(crop, (config.IMAGE_SIZE, config.IMAGE_SIZE))
+            crop = tf.keras.applications.mobilenet_v2.preprocess_input(crop * 255.0)
+            yield [tf.expand_dims(crop, 0)]
 
     return gen
 
 
-def export_tflite(
-    quantize: bool = True,
-    out_path: Path | str | None = None,
-) -> Path:
+def export_tflite(quantize: bool = True, out_path: Path | str | None = None) -> Path:
     config.MODELS_DIR.mkdir(parents=True, exist_ok=True)
     model = load_trained_model()
 
-    # Concrete function for dict-output Keras model
-    @tf.function(input_signature=[tf.TensorSpec([1, config.IMAGE_SIZE, config.IMAGE_SIZE, 3], tf.float32)])
+    @tf.function(
+        input_signature=[
+            tf.TensorSpec([1, config.IMAGE_SIZE, config.IMAGE_SIZE, 3], tf.float32)
+        ]
+    )
     def serving(x):
         return model(x, training=False)
 
@@ -52,7 +54,6 @@ def export_tflite(
     if quantize:
         converter.optimizations = [tf.lite.Optimize.DEFAULT]
         converter.representative_dataset = _representative_dataset()
-        # Float16 quantization — robust on CPU without full int8 I/O constraints
         converter.target_spec.supported_types = [tf.float16]
         suffix = "fp16"
     else:
@@ -63,17 +64,14 @@ def export_tflite(
     out_path.write_bytes(tflite_model)
     print(f"Wrote TFLite model ({len(tflite_model) / 1e6:.2f} MB) → {out_path}")
 
-    # Quick sanity check
     interpreter = tf.lite.Interpreter(model_path=str(out_path))
     interpreter.allocate_tensors()
     inp = interpreter.get_input_details()[0]
     dummy = np.zeros(inp["shape"], dtype=np.float32)
     interpreter.set_tensor(inp["index"], dummy)
     interpreter.invoke()
-    outs = interpreter.get_output_details()
-    print("TFLite outputs:")
-    for o in outs:
-        print(f"  {o['name']}: shape={o['shape']} dtype={o['dtype']}")
+    for o in interpreter.get_output_details():
+        print(f"  output {o['name']}: shape={o['shape']} dtype={o['dtype']}")
     return out_path
 
 

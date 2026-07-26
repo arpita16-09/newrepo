@@ -1,4 +1,4 @@
-"""Pascal VOC XML parsing, TF dataset construction, and augmentation."""
+"""Pascal VOC XML parsing, face-crop dataset, and augmentation."""
 
 from __future__ import annotations
 
@@ -15,10 +15,10 @@ from . import config
 
 
 def parse_voc_xml(xml_path: Path | str) -> dict[str, Any]:
-    """Parse one Pascal VOC annotation file into a TensorFlow-friendly dict.
+    """Parse one Pascal VOC annotation into TensorFlow-friendly fields.
 
-    Returns normalized boxes in ``[ymin, xmin, ymax, xmax]`` format (0–1)
-    relative to the original image size — ready for resize + model heads.
+    Boxes are absolute pixel coords ``[ymin, xmin, ymax, xmax]`` plus
+    normalized copies.
     """
     xml_path = Path(xml_path)
     root = ET.parse(xml_path).getroot()
@@ -27,35 +27,36 @@ def parse_voc_xml(xml_path: Path | str) -> dict[str, Any]:
     width = float(root.findtext("size/width"))
     height = float(root.findtext("size/height"))
 
-    boxes: list[list[float]] = []
+    boxes_px: list[list[float]] = []
+    boxes_norm: list[list[float]] = []
     labels: list[int] = []
 
     for obj in root.findall("object"):
         name = obj.findtext("name")
-        if name not in config.CLASS_TO_IDX or name == "no_object":
+        if name not in config.CLASS_TO_IDX:
             continue
         bnd = obj.find("bndbox")
         xmin = float(bnd.findtext("xmin"))
         ymin = float(bnd.findtext("ymin"))
         xmax = float(bnd.findtext("xmax"))
         ymax = float(bnd.findtext("ymax"))
+        xmin = float(np.clip(xmin, 0, width - 1))
+        ymin = float(np.clip(ymin, 0, height - 1))
+        xmax = float(np.clip(xmax, xmin + 1, width))
+        ymax = float(np.clip(ymax, ymin + 1, height))
 
-        # Clamp + normalize to [0, 1], TensorFlow box order: yxyx
-        ymin_n = np.clip(ymin / height, 0.0, 1.0)
-        xmin_n = np.clip(xmin / width, 0.0, 1.0)
-        ymax_n = np.clip(ymax / height, 0.0, 1.0)
-        xmax_n = np.clip(xmax / width, 0.0, 1.0)
-        if ymax_n <= ymin_n or xmax_n <= xmin_n:
-            continue
-
-        boxes.append([ymin_n, xmin_n, ymax_n, xmax_n])
+        boxes_px.append([ymin, xmin, ymax, xmax])
+        boxes_norm.append(
+            [ymin / height, xmin / width, ymax / height, xmax / width]
+        )
         labels.append(config.CLASS_TO_IDX[name])
 
     return {
         "filename": filename,
         "width": width,
         "height": height,
-        "boxes": np.asarray(boxes, dtype=np.float32),
+        "boxes_px": np.asarray(boxes_px, dtype=np.float32),
+        "boxes": np.asarray(boxes_norm, dtype=np.float32),
         "labels": np.asarray(labels, dtype=np.int32),
         "xml_path": str(xml_path),
     }
@@ -76,7 +77,6 @@ def load_dataset_index(
             continue
         image_path = images_dir / ann["filename"]
         if not image_path.exists():
-            # Some dumps use .jpg while XML says .png (or vice versa)
             stem = Path(ann["filename"]).stem
             candidates = list(images_dir.glob(stem + ".*"))
             if not candidates:
@@ -87,47 +87,61 @@ def load_dataset_index(
     return records
 
 
-def _pad_targets(
-    boxes: np.ndarray,
-    labels: np.ndarray,
-    max_boxes: int = config.MAX_BOXES,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Pad / truncate boxes & one-hot labels; return objectness mask."""
-    n = len(boxes)
-    if n > max_boxes:
-        # Keep largest faces when an image is crowded
-        areas = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
-        keep = np.argsort(-areas)[:max_boxes]
-        boxes = boxes[keep]
-        labels = labels[keep]
-        n = max_boxes
+def _padded_crop_window(
+    box_px: np.ndarray,
+    img_h: int,
+    img_w: int,
+    pad: float = config.CROP_PAD,
+) -> tuple[int, int, int, int, np.ndarray]:
+    """Return crop window (y0,x0,y1,x1) and face box normalized inside the crop."""
+    ymin, xmin, ymax, xmax = box_px
+    bh = ymax - ymin
+    bw = xmax - xmin
+    y0 = max(0, int(ymin - pad * bh))
+    x0 = max(0, int(xmin - pad * bw))
+    y1 = min(img_h, int(ymax + pad * bh))
+    x1 = min(img_w, int(xmax + pad * bw))
+    # Ensure non-empty
+    if y1 <= y0:
+        y1 = min(img_h, y0 + 1)
+    if x1 <= x0:
+        x1 = min(img_w, x0 + 1)
 
-    padded_boxes = np.zeros((max_boxes, 4), dtype=np.float32)
-    padded_labels = np.zeros((max_boxes, config.NUM_CLASSES), dtype=np.float32)
-    mask = np.zeros((max_boxes,), dtype=np.float32)
-
-    if n:
-        padded_boxes[:n] = boxes[:n]
-        for i, lab in enumerate(labels[:n]):
-            padded_labels[i, int(lab)] = 1.0
-        mask[:n] = 1.0
-
-    # Empty slots → no_object class
-    for i in range(n, max_boxes):
-        padded_labels[i, config.CLASS_TO_IDX["no_object"]] = 1.0
-
-    return padded_boxes, padded_labels, mask
+    ch = float(y1 - y0)
+    cw = float(x1 - x0)
+    box_in_crop = np.array(
+        [
+            (ymin - y0) / ch,
+            (xmin - x0) / cw,
+            (ymax - y0) / ch,
+            (xmax - x0) / cw,
+        ],
+        dtype=np.float32,
+    )
+    box_in_crop = np.clip(box_in_crop, 0.0, 1.0)
+    return y0, x0, y1, x1, box_in_crop
 
 
-def encode_record(record: dict[str, Any]) -> dict[str, Any]:
-    """Encode one annotation record into fixed-size model targets."""
-    boxes, labels, mask = _pad_targets(record["boxes"], record["labels"])
-    return {
-        "image_path": record["image_path"],
-        "boxes": boxes,
-        "labels": labels,
-        "mask": mask,
-    }
+def build_crop_index(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Expand image records into per-face crop samples."""
+    crops: list[dict[str, Any]] = []
+    for rec in records:
+        h, w = int(rec["height"]), int(rec["width"])
+        for box_px, box_norm, lab in zip(
+            rec["boxes_px"], rec["boxes"], rec["labels"]
+        ):
+            y0, x0, y1, x1, box_in_crop = _padded_crop_window(box_px, h, w)
+            crops.append(
+                {
+                    "image_path": rec["image_path"],
+                    "crop": [y0, x0, y1, x1],
+                    "box": box_in_crop.tolist(),  # face box inside crop
+                    "box_norm_full": box_norm.tolist(),  # in full image
+                    "label": int(lab),
+                    "source_image": rec["image_path"],
+                }
+            )
+    return crops
 
 
 def create_splits(
@@ -135,8 +149,8 @@ def create_splits(
     seed: int = config.SEED,
     train_ratio: float = config.TRAIN_RATIO,
     val_ratio: float = config.VAL_RATIO,
-) -> dict[str, list[dict[str, Any]]]:
-    """Stratify-free random split into train / val / test."""
+) -> dict[str, Any]:
+    """Split by *image* first (avoid leakage), then expand to face crops."""
     indices = np.arange(len(records))
     train_idx, temp_idx = train_test_split(
         indices, train_size=train_ratio, random_state=seed, shuffle=True
@@ -146,142 +160,141 @@ def create_splits(
         temp_idx, train_size=relative_val, random_state=seed, shuffle=True
     )
 
-    def take(idxs: np.ndarray) -> list[dict[str, Any]]:
-        return [encode_record(records[i]) for i in idxs]
+    def take(idxs: np.ndarray) -> dict[str, Any]:
+        imgs = [records[i] for i in idxs]
+        return {"images": imgs, "crops": build_crop_index(imgs)}
 
-    splits = {
+    return {
         "train": take(train_idx),
         "val": take(val_idx),
         "test": take(test_idx),
     }
-    return splits
 
 
-def save_splits(splits: dict[str, list[dict[str, Any]]], path: Path | str | None = None) -> Path:
+def save_splits(splits: dict[str, Any], path: Path | str | None = None) -> Path:
     path = Path(path or config.SPLITS_PATH)
     path.parent.mkdir(parents=True, exist_ok=True)
-    serializable = {}
-    for split, items in splits.items():
-        serializable[split] = [
-            {
-                "image_path": item["image_path"],
-                "boxes": item["boxes"].tolist(),
-                "labels": item["labels"].tolist(),
-                "mask": item["mask"].tolist(),
-            }
-            for item in items
-        ]
-    path.write_text(json.dumps(serializable, indent=2))
+
+    def ser_image(rec: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "image_path": rec["image_path"],
+            "width": rec["width"],
+            "height": rec["height"],
+            "boxes": rec["boxes"].tolist(),
+            "boxes_px": rec["boxes_px"].tolist(),
+            "labels": rec["labels"].tolist(),
+        }
+
+    out = {}
+    for split, payload in splits.items():
+        out[split] = {
+            "images": [ser_image(r) for r in payload["images"]],
+            "crops": payload["crops"],
+        }
+    path.write_text(json.dumps(out))
     return path
 
 
-def load_splits(path: Path | str | None = None) -> dict[str, list[dict[str, Any]]]:
+def load_splits(path: Path | str | None = None) -> dict[str, Any]:
     path = Path(path or config.SPLITS_PATH)
     raw = json.loads(path.read_text())
-    splits: dict[str, list[dict[str, Any]]] = {}
-    for split, items in raw.items():
-        splits[split] = [
-            {
-                "image_path": item["image_path"],
-                "boxes": np.asarray(item["boxes"], dtype=np.float32),
-                "labels": np.asarray(item["labels"], dtype=np.float32),
-                "mask": np.asarray(item["mask"], dtype=np.float32),
-            }
-            for item in items
-        ]
+    splits: dict[str, Any] = {}
+    for split, payload in raw.items():
+        images = []
+        for item in payload["images"]:
+            images.append(
+                {
+                    "image_path": item["image_path"],
+                    "width": item["width"],
+                    "height": item["height"],
+                    "boxes": np.asarray(item["boxes"], dtype=np.float32),
+                    "boxes_px": np.asarray(item["boxes_px"], dtype=np.float32),
+                    "labels": np.asarray(item["labels"], dtype=np.int32),
+                }
+            )
+        crops = payload["crops"]
+        splits[split] = {"images": images, "crops": crops}
     return splits
 
 
 # ---------------------------------------------------------------------------
-# tf.data pipeline
+# tf.data pipeline (face crops)
 # ---------------------------------------------------------------------------
 
-def _decode_and_resize(path: tf.Tensor) -> tf.Tensor:
-    raw = tf.io.read_file(path)
+def _load_crop(image_path, crop, box, label, training: bool):
+    raw = tf.io.read_file(image_path)
     image = tf.io.decode_image(raw, channels=3, expand_animations=False)
-    image = tf.image.convert_image_dtype(image, tf.float32)  # [0, 1]
-    image = tf.image.resize(image, (config.IMAGE_SIZE, config.IMAGE_SIZE))
-    return image
+    image = tf.image.convert_image_dtype(image, tf.float32)
+    y0, x0, y1, x1 = crop[0], crop[1], crop[2], crop[3]
+    # dynamic slice
+    cropped = image[y0:y1, x0:x1, :]
+    cropped = tf.image.resize(cropped, (config.IMAGE_SIZE, config.IMAGE_SIZE))
 
-
-def _rotate_image(image: tf.Tensor, max_radians: float = 0.14) -> tf.Tensor:
-    """Small random rotation (±max_radians) via projective transform."""
-    angle = tf.random.uniform((), minval=-max_radians, maxval=max_radians)
-    cos = tf.cos(angle)
-    sin = tf.sin(angle)
-    cx, cy = 0.5, 0.5
-    a0, a1 = cos, sin
-    a2 = (1.0 - cos) * cx - sin * cy
-    b0, b1 = -sin, cos
-    b2 = sin * cx + (1.0 - cos) * cy
-    transform = tf.reshape(tf.stack([a0, a1, a2, b0, b1, b2, 0.0, 0.0]), (1, 8))
-    image = tf.expand_dims(image, 0)
-    image = tf.raw_ops.ImageProjectiveTransformV3(
-        images=image,
-        transforms=transform,
-        output_shape=tf.shape(image)[1:3],
-        interpolation="BILINEAR",
-        fill_mode="REFLECT",
-        fill_value=0.0,
-    )
-    return tf.squeeze(image, 0)
-
-
-def _augment(image: tf.Tensor, boxes: tf.Tensor, labels: tf.Tensor, mask: tf.Tensor):
-    """Train-time augmentation: horizontal flip, small rotate, color jitter."""
-    # Horizontal flip — update xmin/xmax for TensorFlow yxyx boxes
-    if tf.random.uniform(()) > 0.5:
-        image = tf.image.flip_left_right(image)
-        ymin, xmin, ymax, xmax = tf.unstack(boxes, axis=-1)
-        boxes = tf.stack([ymin, 1.0 - xmax, ymax, 1.0 - xmin], axis=-1)
-
-    # Mild rotation (±8°). Boxes kept as-is (acceptable for small angles).
-    if tf.random.uniform(()) > 0.5:
-        image = _rotate_image(image, max_radians=0.14)
-
-    # Color jitter
-    image = tf.image.random_brightness(image, max_delta=0.15)
-    image = tf.image.random_contrast(image, lower=0.85, upper=1.15)
-    image = tf.image.random_saturation(image, lower=0.85, upper=1.15)
-    image = tf.image.random_hue(image, max_delta=0.03)
-    image = tf.clip_by_value(image, 0.0, 1.0)
-
-    return image, boxes, labels, mask
-
-
-def _parse_sample(image_path, boxes, labels, mask, training: bool):
-    image = _decode_and_resize(image_path)
     if training:
-        image, boxes, labels, mask = _augment(image, boxes, labels, mask)
-    # MobileNetV2 preprocess: scale to [-1, 1]
-    image_pp = tf.keras.applications.mobilenet_v2.preprocess_input(image * 255.0)
-    targets = {"boxes": boxes, "labels": labels, "mask": mask}
-    return image_pp, targets
+        if tf.random.uniform(()) > 0.5:
+            cropped = tf.image.flip_left_right(cropped)
+            ymin, xmin, ymax, xmax = tf.unstack(box)
+            box = tf.stack([ymin, 1.0 - xmax, ymax, 1.0 - xmin])
+        # Small random rotation (±8°) via projective transform
+        if tf.random.uniform(()) > 0.5:
+            angle = tf.random.uniform((), -0.14, 0.14)
+            cos, sin = tf.cos(angle), tf.sin(angle)
+            cx = cy = 0.5
+            transform = tf.reshape(
+                tf.stack(
+                    [
+                        cos,
+                        sin,
+                        (1.0 - cos) * cx - sin * cy,
+                        -sin,
+                        cos,
+                        sin * cx + (1.0 - cos) * cy,
+                        0.0,
+                        0.0,
+                    ]
+                ),
+                (1, 8),
+            )
+            cropped = tf.raw_ops.ImageProjectiveTransformV3(
+                images=tf.expand_dims(cropped, 0),
+                transforms=transform,
+                output_shape=tf.shape(cropped)[:2],
+                interpolation="BILINEAR",
+                fill_mode="REFLECT",
+                fill_value=0.0,
+            )
+            cropped = tf.squeeze(cropped, 0)
+        cropped = tf.image.random_brightness(cropped, 0.15)
+        cropped = tf.image.random_contrast(cropped, 0.85, 1.15)
+        cropped = tf.image.random_saturation(cropped, 0.85, 1.15)
+        cropped = tf.clip_by_value(cropped, 0.0, 1.0)
+
+    image_pp = tf.keras.applications.mobilenet_v2.preprocess_input(cropped * 255.0)
+    label_oh = tf.one_hot(label, config.NUM_CLASSES)
+    return image_pp, {"boxes": box, "labels": label_oh}
 
 
 def build_tf_dataset(
-    items: list[dict[str, Any]],
+    crops: list[dict[str, Any]],
     training: bool = False,
     batch_size: int = config.BATCH_SIZE,
     shuffle: bool | None = None,
 ) -> tf.data.Dataset:
-    """Build a performant ``tf.data.Dataset`` from encoded split items."""
     if shuffle is None:
         shuffle = training
 
-    image_paths = [x["image_path"] for x in items]
-    boxes = np.stack([x["boxes"] for x in items]).astype(np.float32)
-    labels = np.stack([x["labels"] for x in items]).astype(np.float32)
-    masks = np.stack([x["mask"] for x in items]).astype(np.float32)
+    paths = [c["image_path"] for c in crops]
+    crop_arr = np.asarray([c["crop"] for c in crops], dtype=np.int32)
+    boxes = np.asarray([c["box"] for c in crops], dtype=np.float32)
+    labels = np.asarray([c["label"] for c in crops], dtype=np.int32)
 
-    ds = tf.data.Dataset.from_tensor_slices((image_paths, boxes, labels, masks))
+    ds = tf.data.Dataset.from_tensor_slices((paths, crop_arr, boxes, labels))
     if shuffle:
-        ds = ds.shuffle(buffer_size=min(len(items), 512), seed=config.SEED)
+        ds = ds.shuffle(buffer_size=min(len(crops), 2048), seed=config.SEED)
 
-    def _map(path, b, l, m):
-        return _parse_sample(path, b, l, m, training=training)
+    def _map(path, crop, box, label):
+        return _load_crop(path, crop, box, label, training=training)
 
     ds = ds.map(_map, num_parallel_calls=tf.data.AUTOTUNE)
-    ds = ds.batch(batch_size)
-    ds = ds.prefetch(tf.data.AUTOTUNE)
+    ds = ds.batch(batch_size).prefetch(tf.data.AUTOTUNE)
     return ds

@@ -1,0 +1,17 @@
+{
+  "metrics_path": "/workspace/face_mask_detection/outputs/metrics/metrics_test.json",
+  "overlays": [
+    "/workspace/face_mask_detection/outputs/predictions/test_overlay_00.png",
+    "/workspace/face_mask_detection/outputs/predictions/test_overlay_01.png",
+    "/workspace/face_mask_detection/outputs/predictions/test_overlay_02.png",
+    "/workspace/face_mask_detection/outputs/predictions/test_overlay_03.png",
+    "/workspace/face_mask_detection/outputs/predictions/test_overlay_04.png",
+    "/workspace/face_mask_detection/outputs/predictions/test_overlay_05.png",
+    "/workspace/face_mask_detection/outputs/predictions/test_overlay_06.png",
+    "/workspace/face_mask_detection/outputs/predictions/test_overlay_07.png",
+    "/workspace/face_mask_detection/outputs/predictions/test_overlay_08.png",
+    "/workspace/face_mask_detection/outputs/predictions/test_overlay_09.png"
+  ],
+  "mAP@0.5": 0.1184561499720294,
+  "classification_accuracy": 0.9036918138041734
+}

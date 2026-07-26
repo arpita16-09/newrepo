@@ -1,4 +1,4 @@
-"""OpenCV + TensorFlow SavedModel / Keras inference utilities."""
+"""OpenCV + TensorFlow SavedModel inference (YuNet faces + mask CNN)."""
 
 from __future__ import annotations
 
@@ -14,9 +14,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src import config
-from src.metrics import decode_predictions
+from src.evaluate import detect_full_image, load_trained_model
+from src.face_detector import YuNetFaceDetector
 
-# BGR colors for OpenCV overlays
 CV_COLORS = {
     "with_mask": (40, 200, 40),
     "without_mask": (40, 40, 220),
@@ -25,7 +25,7 @@ CV_COLORS = {
 
 
 class MaskDetectorInference:
-    """Load a SavedModel or .keras checkpoint and run detection on BGR frames."""
+    """Full-image mask detection: YuNet face proposals + MobileNetV2 classifier."""
 
     def __init__(
         self,
@@ -33,69 +33,14 @@ class MaskDetectorInference:
         conf_threshold: float = config.CONF_THRESHOLD,
     ):
         self.conf_threshold = conf_threshold
-        self.model = self._load(model_path)
-        self.image_size = config.IMAGE_SIZE
-
-    def _load(self, model_path: str | Path | None):
-        candidates = []
-        if model_path:
-            candidates.append(Path(model_path))
-        candidates.extend(
-            [
-                config.MODELS_DIR / "saved_model",
-                config.MODELS_DIR / "mask_detector_final.keras",
-                config.MODELS_DIR / "best_mask_detector.keras",
-            ]
-        )
-        for path in candidates:
-            if not path.exists():
-                continue
-            print(f"Loading inference model from {path}")
-            if path.is_dir():
-                return tf.saved_model.load(str(path))
-            return tf.keras.models.load_model(str(path), compile=False)
-        raise FileNotFoundError(
-            "No trained model found under outputs/models. Train first."
-        )
-
-    def _predict_arrays(self, x: np.ndarray):
-        if hasattr(self.model, "signatures"):
-            # SavedModel
-            fn = self.model.signatures.get("serving_default")
-            if fn is None:
-                # raw callable
-                out = self.model(tf.constant(x), training=False)
-            else:
-                out = fn(tf.constant(x))
-        else:
-            out = self.model(x, training=False)
-
-        if isinstance(out, dict):
-            # Keys may be 'boxes'/'labels' or 'output_0'/...
-            boxes_key = "boxes" if "boxes" in out else sorted(out.keys())[0]
-            labels_key = "labels" if "labels" in out else sorted(out.keys())[1]
-            boxes = out[boxes_key].numpy()[0]
-            labels = out[labels_key].numpy()[0]
-        else:
-            boxes = np.array(out[0])[0]
-            labels = np.array(out[1])[0]
-        return boxes, labels
-
-    def preprocess(self, bgr: np.ndarray) -> tuple[np.ndarray, tuple[int, int]]:
-        h, w = bgr.shape[:2]
-        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        resized = cv2.resize(rgb, (self.image_size, self.image_size))
-        x = resized.astype(np.float32)
-        x = tf.keras.applications.mobilenet_v2.preprocess_input(x)
-        x = np.expand_dims(x, 0)
-        return x, (w, h)
+        self.model = load_trained_model(model_path)
+        self.face_det = YuNetFaceDetector()
 
     def detect(self, bgr: np.ndarray) -> list[dict]:
-        x, (w, h) = self.preprocess(bgr)
-        boxes, labels = self._predict_arrays(x)
-        decoded = decode_predictions(boxes, labels, self.conf_threshold)
+        h, w = bgr.shape[:2]
+        raw = detect_full_image(self.model, self.face_det, bgr, self.conf_threshold)
         results = []
-        for box, cls_id, score in decoded:
+        for box, cls_id, score in raw:
             ymin, xmin, ymax, xmax = box
             results.append(
                 {
